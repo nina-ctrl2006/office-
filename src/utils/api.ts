@@ -56,6 +56,15 @@ export class ApiRequestError extends Error {
 
 const SESSION_KEY = 'om_current_user_id';
 let inMemoryUserId = '';
+let apiEndpointUnavailable = false;
+
+export function resetApiAvailabilityCache(): void {
+  apiEndpointUnavailable = false;
+}
+
+export function isApiUnavailable(): boolean {
+  return apiEndpointUnavailable;
+}
 
 export function getStoredUserId(): string {
   try {
@@ -92,6 +101,11 @@ async function request<T>(
   fallback?: (userId: string) => T
 ): Promise<T> {
   const userId = getStoredUserId();
+
+  if (fallback && apiEndpointUnavailable) {
+    return executeFallback(() => fallback(userId));
+  }
+
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string> | undefined),
@@ -105,12 +119,14 @@ async function request<T>(
     res = await fetch(url, { ...options, headers });
   } catch (networkErr) {
     if (fallback) {
+      apiEndpointUnavailable = true;
       return executeFallback(() => fallback(userId));
     }
     throw networkErr;
   }
 
   if (fallback && shouldUseLocalFallbackFromResponse(res)) {
+    apiEndpointUnavailable = true;
     return executeFallback(() => fallback(userId));
   }
 
@@ -121,6 +137,7 @@ async function request<T>(
       data = JSON.parse(rawText);
     } catch {
       if (fallback) {
+        apiEndpointUnavailable = true;
         return executeFallback(() => fallback(userId));
       }
       data = {};

@@ -13,7 +13,13 @@ import {
   shouldUseLocalFallbackFromResponse,
   type StorageLike,
 } from './localFallbackDb';
-import { ApiRequestError, api, setStoredUserId } from './api';
+import {
+  ApiRequestError,
+  api,
+  isApiUnavailable,
+  resetApiAvailabilityCache,
+  setStoredUserId,
+} from './api';
 
 function createMemoryStorage(): StorageLike {
   const map = new Map<string, string>();
@@ -211,8 +217,9 @@ test('localSaveQuiz and localSaveGame persist admin edits in storage', () => {
   assert.ok(boot.games.some((g) => g.id === savedGame.game.id));
 });
 
-test('api client automatically falls back when fetch returns 404 or throws network error', async () => {
+test('api client automatically falls back on 404/network error and avoids repeated 404 calls', async () => {
   resetInMemoryLocalFallbackDb();
+  resetApiAvailabilityCache();
   const memStorage = createMemoryStorage();
   const originalFetch = globalThis.fetch;
   const originalLocalStorage = (globalThis as { localStorage?: StorageLike }).localStorage;
@@ -223,10 +230,19 @@ test('api client automatically falls back when fetch returns 404 or throws netwo
       configurable: true,
     });
 
+    let fetchCount = 0;
     // Simulate Vercel 404 for /api/*
-    globalThis.fetch = (async () =>
-      new Response('Not Found', { status: 404 })) as typeof fetch;
+    globalThis.fetch = (async () => {
+      fetchCount += 1;
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch;
 
+    const initialBoot = await api.bootstrap();
+    assert.ok(initialBoot.materials.length >= 5);
+    assert.equal(isApiUnavailable(), true);
+    assert.equal(fetchCount, 1);
+
+    // Subsequent register/login/attempt/bootstrap calls should NOT fire doomed 404 fetches
     const reg = await api.register({
       name: 'Siswa Vercel',
       email: 'vercel@sekolah.id',
@@ -237,11 +253,6 @@ test('api client automatically falls back when fetch returns 404 or throws netwo
     const boot = await api.bootstrap();
     assert.equal(boot.currentUser?.email, 'vercel@sekolah.id');
     assert.ok(boot.materials.length >= 5);
-
-    // Simulate network failure for subsequent attempt save
-    globalThis.fetch = (async () => {
-      throw new TypeError('Failed to fetch');
-    }) as typeof fetch;
 
     const saved = await api.submitAttempt({
       materialId: 'mat_data_pegawai',
@@ -262,8 +273,19 @@ test('api client automatically falls back when fetch returns 404 or throws netwo
 
     const bootAfter = await api.bootstrap();
     assert.equal(bootAfter.attempts.length, 1);
+    assert.equal(fetchCount, 1);
+
+    // Network failure on fresh session also triggers sticky fallback
+    resetApiAvailabilityCache();
+    globalThis.fetch = (async () => {
+      throw new TypeError('Failed to fetch');
+    }) as typeof fetch;
+    const offlineBoot = await api.bootstrap();
+    assert.equal(isApiUnavailable(), true);
+    assert.equal(offlineBoot.attempts.length, 1);
 
     // Real 401 JSON from backend must NOT fall back and must surface ApiRequestError
+    resetApiAvailabilityCache();
     globalThis.fetch = (async () =>
       new Response(JSON.stringify({ error: 'Email atau kata sandi tidak sesuai.' }), {
         status: 401,
@@ -275,6 +297,7 @@ test('api client automatically falls back when fetch returns 404 or throws netwo
       (err: unknown) => err instanceof ApiRequestError && err.message.includes('tidak sesuai')
     );
   } finally {
+    resetApiAvailabilityCache();
     setStoredUserId('');
     globalThis.fetch = originalFetch;
     if (originalLocalStorage === undefined) {
